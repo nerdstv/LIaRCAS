@@ -1,4 +1,13 @@
-version: "3.8"
+# Shared development API-key clients. Two tenants let the E2E script verify tenant isolation.
+# Indexed variables replace the whole liarcas.auth.clients list from application.yml.
+x-liarcas-dev-auth: &liarcas-dev-auth
+  LIARCAS_AUTH_HEADER_NAME: X-API-Key
+  LIARCAS_AUTH_CLIENTS_0_CLIENTID: local-dev-client
+  LIARCAS_AUTH_CLIENTS_0_APIKEY: local-dev-api-key
+  LIARCAS_AUTH_CLIENTS_0_TENANTID: tenant-001
+  LIARCAS_AUTH_CLIENTS_1_CLIENTID: local-dev-client-2
+  LIARCAS_AUTH_CLIENTS_1_APIKEY: local-dev-api-key-2
+  LIARCAS_AUTH_CLIENTS_1_TENANTID: tenant-002
 
 # Local development stack for LIaRCAS services and supporting infrastructure.
 services:
@@ -35,6 +44,13 @@ services:
       ES_JAVA_OPTS: -Xms512m -Xmx512m
     ports:
       - "9200:9200"
+    # Lets dependent services start only once the cluster can serve requests.
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs 'http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=5s' || exit 1"]
+      interval: 5s
+      timeout: 10s
+      retries: 36
+      start_period: 20s
 
   # One-shot initializer that ensures required Kafka topics exist before services start.
   kafka-init:
@@ -53,26 +69,42 @@ services:
       context: .
       dockerfile: log-ingestion-service/Dockerfile
     depends_on:
-      - kafka-init
+      kafka-init:
+        condition: service_completed_successfully
     ports:
       - "8081:8081"
     environment:
+      <<: *liarcas-dev-auth
       KAFKA_BOOTSTRAP_SERVERS: kafka:29092
-      LIARCAS_AUTH_HEADER_NAME: X-API-Key
-      LIARCAS_CLIENT_ID: local-dev-client
-      LIARCAS_API_KEY: local-dev-api-key
-      LIARCAS_TENANT_ID: tenant-001
 
   # Kafka consumer that persists log events to Elasticsearch.
   log-processing-service:
     build:
       context: .
       dockerfile: log-processing-service/Dockerfile
+    # Startup fails fast if Elasticsearch is unreachable, so wait for real readiness
+    # (and for the raw-logs topic) instead of mere container start.
     depends_on:
-      - kafka-init
-      - elasticsearch
+      kafka-init:
+        condition: service_completed_successfully
+      elasticsearch:
+        condition: service_healthy
     ports:
       - "8082:8082"
     environment:
       KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      ELASTICSEARCH_URIS: http://elasticsearch:9200
+
+  # Tenant-scoped, read-only REST API for querying stored logs.
+  root-cause-service:
+    build:
+      context: .
+      dockerfile: root-cause-service/Dockerfile
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+    ports:
+      - "8083:8083"
+    environment:
+      <<: *liarcas-dev-auth
       ELASTICSEARCH_URIS: http://elasticsearch:9200

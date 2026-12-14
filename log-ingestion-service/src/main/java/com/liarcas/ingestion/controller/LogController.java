@@ -1,6 +1,7 @@
 package com.liarcas.ingestion.controller;
 
 import java.time.Instant;
+import java.util.Locale;
 import java.util.UUID;
 
 import jakarta.validation.Valid;
@@ -45,6 +46,8 @@ public class LogController {
         }
 
         logEvent.setTenantId(tenantPrincipal.tenantId());
+        // Stored as a keyword, so normalize to keep level filters exact-match friendly.
+        logEvent.setLevel(logEvent.getLevel().toUpperCase(Locale.ROOT));
 
         if (logEvent.getId() == null || logEvent.getId().isBlank()) {
             logEvent.setId(UUID.randomUUID().toString());

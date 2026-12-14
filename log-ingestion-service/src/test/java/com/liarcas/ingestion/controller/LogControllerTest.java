@@ -281,6 +281,28 @@ class LogControllerTest {
     }
 
     @Test
+    void shouldNormalizeLevelToUpperCaseBeforePublishing() throws Exception {
+        String payload = """
+                {
+                  "serviceName": "payment-service",
+                  "level": "error",
+                  "message": "Database timeout"
+                }
+                """;
+
+        mockMvc.perform(post("/logs")
+                        .header(API_KEY_HEADER, API_KEY)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(payload))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.level").value("ERROR"));
+
+        ArgumentCaptor<LogEvent> eventCaptor = ArgumentCaptor.forClass(LogEvent.class);
+        verify(kafkaTemplate).send(eq("raw-logs"), org.mockito.ArgumentMatchers.anyString(), eventCaptor.capture());
+        assertThat(eventCaptor.getValue().getLevel()).isEqualTo("ERROR");
+    }
+
+    @Test
     void shouldRejectMissingApiKey() throws Exception {
         String payload = """
                 {

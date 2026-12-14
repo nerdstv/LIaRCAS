@@ -22,6 +22,12 @@
     <properties>
         <!-- Project-wide Java toolchain version inherited by child modules. -->
         <java.version>17</java.version>
+        <!--
+            Spring Boot 3.4.1 manages Testcontainers 1.20.4, whose Docker client speaks API 1.32.
+            Docker Engine 29+ (Docker Desktop and GitHub-hosted runners) requires API 1.44+,
+            so integration tests cannot find Docker without this override.
+        -->
+        <testcontainers.version>1.21.4</testcontainers.version>
     </properties>
 
     <!-- Build order for module compilation and dependency resolution. -->

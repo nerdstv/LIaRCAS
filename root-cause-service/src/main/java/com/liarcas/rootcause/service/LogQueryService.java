@@ -1,7 +1,7 @@
 package com.liarcas.rootcause.service;
 
 import java.util.List;
-import java.util.Set;
+import java.util.Locale;
 
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Sort;
@@ -17,21 +17,25 @@ import com.liarcas.rootcause.document.LogEventDocument;
 import com.liarcas.rootcause.dto.LogEntryResponse;
 import com.liarcas.rootcause.dto.LogQueryFilter;
 import com.liarcas.rootcause.dto.PagedResponse;
+import com.liarcas.rootcause.exception.InvalidLogQueryException;
 import com.liarcas.rootcause.index.IndexNameUtil;
 
 /**
  * Queries tenant-scoped Elasticsearch indices for log entries.
  *
- * Tenant isolation is enforced by always resolving the index from the caller's
- * authenticated tenantId; no request input can select a different tenant's index.
+ * Tenant isolation is enforced twice: the index is always resolved from the caller's
+ * authenticated tenantId, and every query carries an exact tenantId term filter. No
+ * request input can select a different tenant's index or documents.
  */
 @Service
 public class LogQueryService {
 
     /** Log levels accepted by the ingestion pipeline; used to validate the level filter. */
-    public static final Set<String> VALID_LEVELS = Set.of("TRACE", "DEBUG", "INFO", "WARN", "ERROR", "FATAL");
+    public static final List<String> VALID_LEVELS = List.of("TRACE", "DEBUG", "INFO", "WARN", "ERROR", "FATAL");
 
     private static final int MAX_PAGE_SIZE = 200;
+    /** Matches Elasticsearch's default index.max_result_window for from + size paging. */
+    private static final int MAX_RESULT_WINDOW = 10_000;
     private static final String TIMESTAMP_FIELD = "timestamp";
 
     private final ElasticsearchOperations elasticsearchOperations;
@@ -55,18 +59,7 @@ public class LogQueryService {
         if (tenantId == null || tenantId.isBlank()) {
             throw new IllegalArgumentException("tenantId is required");
         }
-        if (page < 0) {
-            throw new IllegalArgumentException("page must be zero or greater");
-        }
-        if (size < 1 || size > MAX_PAGE_SIZE) {
-            throw new IllegalArgumentException("size must be between 1 and " + MAX_PAGE_SIZE);
-        }
-        if (filter.level() != null && !VALID_LEVELS.contains(filter.level().toUpperCase(java.util.Locale.ROOT))) {
-            throw new IllegalArgumentException("level must be one of " + VALID_LEVELS);
-        }
-        if (filter.from() != null && filter.to() != null && filter.from().isAfter(filter.to())) {
-            throw new IllegalArgumentException("from must not be after to");
-        }
+        validate(filter, page, size);
 
         String tenantIndexName = indexNameUtil.getTenantIndexName(tenantId);
         IndexCoordinates indexCoordinates = IndexCoordinates.of(tenantIndexName);
@@ -75,9 +68,10 @@ public class LogQueryService {
             return new PagedResponse<>(List.of(), page, size, 0, 0);
         }
 
-        Criteria criteria = buildCriteria(filter);
+        Criteria criteria = buildCriteria(tenantId, filter);
         CriteriaQuery query = new CriteriaQuery(criteria);
         query.setPageable(PageRequest.of(page, size, Sort.by(Sort.Direction.DESC, TIMESTAMP_FIELD)));
+        query.setTrackTotalHits(true);
 
         SearchHits<LogEventDocument> searchHits =
                 elasticsearchOperations.search(query, LogEventDocument.class, indexCoordinates);
@@ -93,16 +87,37 @@ public class LogQueryService {
         return new PagedResponse<>(content, page, size, totalElements, totalPages);
     }
 
-    private Criteria buildCriteria(LogQueryFilter filter) {
-        // "tenantId exists" is always true for a valid document; it anchors the query so an
-        // empty filter set still produces a valid match-all-in-index Elasticsearch query.
-        Criteria criteria = Criteria.where("tenantId").exists();
+    private void validate(LogQueryFilter filter, int page, int size) {
+        if (page < 0) {
+            throw new InvalidLogQueryException("page must be zero or greater");
+        }
+        if (size < 1 || size > MAX_PAGE_SIZE) {
+            throw new InvalidLogQueryException("size must be between 1 and " + MAX_PAGE_SIZE);
+        }
+        if ((long) (page + 1) * size > MAX_RESULT_WINDOW) {
+            throw new InvalidLogQueryException(
+                    "page and size exceed the maximum result window of " + MAX_RESULT_WINDOW
+                            + "; narrow the time range instead of paging deeper");
+        }
+        if (filter.level() != null && !filter.level().isBlank()
+                && !VALID_LEVELS.contains(filter.level().toUpperCase(Locale.ROOT))) {
+            throw new InvalidLogQueryException("level must be one of " + VALID_LEVELS);
+        }
+        if (filter.from() != null && filter.to() != null && filter.from().isAfter(filter.to())) {
+            throw new InvalidLogQueryException("from must not be after to");
+        }
+    }
+
+    private Criteria buildCriteria(String tenantId, LogQueryFilter filter) {
+        // Index sanitization is lossy (e.g. "tenant-a" and "TENANT-A" share an index), so the
+        // exact tenantId term is always enforced in addition to index-level scoping.
+        Criteria criteria = Criteria.where("tenantId").is(tenantId);
 
         if (filter.serviceName() != null && !filter.serviceName().isBlank()) {
             criteria = criteria.and(Criteria.where("serviceName").is(filter.serviceName()));
         }
         if (filter.level() != null && !filter.level().isBlank()) {
-            criteria = criteria.and(Criteria.where("level").is(filter.level().toUpperCase(java.util.Locale.ROOT)));
+            criteria = criteria.and(Criteria.where("level").is(filter.level().toUpperCase(Locale.ROOT)));
         }
         if (filter.from() != null) {
             criteria = criteria.and(Criteria.where(TIMESTAMP_FIELD).greaterThanEqual(filter.from()));

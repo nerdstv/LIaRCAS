@@ -22,8 +22,8 @@ public class RootCauseExceptionHandler {
      * @param request current web request
      * @return problem detail payload describing the invalid request
      */
-    @ExceptionHandler(IllegalArgumentException.class)
-    ProblemDetail handleInvalidQuery(IllegalArgumentException exception, ServletWebRequest request) {
+    @ExceptionHandler(InvalidLogQueryException.class)
+    ProblemDetail handleInvalidQuery(InvalidLogQueryException exception, ServletWebRequest request) {
         ProblemDetail problemDetail = ProblemDetail.forStatus(HttpStatus.BAD_REQUEST);
         problemDetail.setType(URI.create("urn:liarcas:problem:invalid-query"));
         problemDetail.setTitle("Invalid log query");

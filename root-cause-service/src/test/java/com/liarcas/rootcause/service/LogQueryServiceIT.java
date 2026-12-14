@@ -94,6 +94,45 @@ class LogQueryServiceIT {
     }
 
     @Test
+    void shouldNotLeakAcrossTenantsWhoseIdsSanitizeToTheSameIndex() {
+        // Both tenant ids resolve to liarcas-logs-tenant-x after index-name sanitization.
+        seed("tenant-x", "log-lower-1", "checkout-service", "ERROR", "lower-case tenant event");
+        seed("TENANT-X", "log-upper-1", "checkout-service", "ERROR", "upper-case tenant event");
+        assertThat(indexNameUtil.getTenantIndexName("tenant-x"))
+                .isEqualTo(indexNameUtil.getTenantIndexName("TENANT-X"));
+
+        LogQueryFilter filter = new LogQueryFilter("checkout-service", null, null, null);
+
+        assertThat(logQueryService.queryLogs("tenant-x", filter, 0, 20).content())
+                .extracting(LogEntryResponse::id)
+                .containsExactly("log-lower-1");
+        assertThat(logQueryService.queryLogs("TENANT-X", filter, 0, 20).content())
+                .extracting(LogEntryResponse::id)
+                .containsExactly("log-upper-1");
+    }
+
+    @Test
+    void shouldApplyLevelAndTimeRangeFiltersAndPaginateNewestFirst() {
+        Instant base = Instant.parse("2026-03-01T10:00:00Z");
+        seed("tenant-005", "log-old", "api", "ERROR", "too old", base.minusSeconds(3600));
+        seed("tenant-005", "log-1", "api", "ERROR", "first", base);
+        seed("tenant-005", "log-2", "api", "ERROR", "second", base.plusSeconds(60));
+        seed("tenant-005", "log-3", "api", "ERROR", "third", base.plusSeconds(120));
+        seed("tenant-005", "log-info", "api", "INFO", "wrong level", base.plusSeconds(30));
+
+        LogQueryFilter filter = new LogQueryFilter("api", "error", base, base.plusSeconds(120));
+
+        PagedResponse<LogEntryResponse> firstPage = logQueryService.queryLogs("tenant-005", filter, 0, 2);
+        assertThat(firstPage.content()).extracting(LogEntryResponse::id).containsExactly("log-3", "log-2");
+        assertThat(firstPage.totalElements()).isEqualTo(3);
+        assertThat(firstPage.totalPages()).isEqualTo(2);
+
+        PagedResponse<LogEntryResponse> secondPage = logQueryService.queryLogs("tenant-005", filter, 1, 2);
+        assertThat(secondPage.content()).extracting(LogEntryResponse::id).containsExactly("log-1");
+        assertThat(secondPage.content().get(0).timestamp()).isEqualTo(base);
+    }
+
+    @Test
     void shouldReturnEmptyPageWhenTenantIndexDoesNotExist() {
         PagedResponse<LogEntryResponse> results =
                 logQueryService.queryLogs("tenant-with-no-logs", NO_FILTER, 0, 20);
@@ -103,13 +142,17 @@ class LogQueryServiceIT {
     }
 
     private void seed(String tenantId, String id, String serviceName, String level, String message) {
+        seed(tenantId, id, serviceName, level, message, Instant.now());
+    }
+
+    private void seed(String tenantId, String id, String serviceName, String level, String message, Instant timestamp) {
         LogEventDocument document = new LogEventDocument();
         document.setId(id);
         document.setTenantId(tenantId);
         document.setServiceName(serviceName);
         document.setLevel(level);
         document.setMessage(message);
-        document.setTimestamp(Instant.now());
+        document.setTimestamp(timestamp);
 
         IndexCoordinates indexCoordinates = IndexCoordinates.of(indexNameUtil.getTenantIndexName(tenantId));
         // Mirror log-processing-service's write path: create the tenant index with the

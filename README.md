@@ -200,13 +200,18 @@ Query parameters (all optional):
 | Parameter     | Type                | Description                                        |
 |---------------|---------------------|----------------------------------------------------|
 | `serviceName` | string              | Exact match on the originating service name        |
-| `level`       | string              | Exact match on log level (TRACE, DEBUG, INFO, WARN, ERROR, FATAL) |
+| `level`       | string              | Log level, case-insensitive (TRACE, DEBUG, INFO, WARN, ERROR, FATAL) |
 | `from`        | ISO-8601 timestamp  | Inclusive lower bound on `timestamp`                |
 | `to`          | ISO-8601 timestamp  | Inclusive upper bound on `timestamp`                |
 | `page`        | integer, default 0  | Zero-based page index                               |
 | `size`        | integer, default 20 | Page size, 1-200                                    |
 
-Results are sorted by `timestamp` descending.
+Results are sorted by `timestamp` descending. `totalElements` is exact.
+
+Pagination limit: `(page + 1) * size` must not exceed 10,000 (Elasticsearch's default
+result window). To read further back, narrow the `from`/`to` range instead of paging deeper.
+
+Ingestion stores `level` in upper case, so `level=error` and `level=ERROR` return the same results.
 
 Example request:
 
@@ -260,13 +265,40 @@ Example error response for an invalid filter (`400 Bad Request`):
 }
 ```
 
-Example response for a missing or invalid API key (`401 Unauthorized`): an empty body
-with status 401.
+Example error response for a malformed parameter such as `from=yesterday` or `page=abc` (`400 Bad Request`):
 
-Tenant isolation: because the tenant used to select the underlying Elasticsearch index
-always comes from the authenticated API key, a caller authenticated for `tenant-001`
-cannot retrieve `tenant-002`'s records - supplying a `tenantId` query parameter has no
-effect, since the endpoint never binds one.
+```json
+{
+	"type": "urn:liarcas:problem:malformed-parameter",
+	"title": "Malformed query parameter",
+	"status": 400,
+	"detail": "Parameter 'from' has an invalid value.",
+	"instance": "/logs"
+}
+```
+
+Error summary:
+
+| Status | `type`                                    | Cause |
+|--------|-------------------------------------------|-------|
+| 400    | `urn:liarcas:problem:invalid-query`       | invalid `level`, `page < 0`, `size` outside 1-200, result window exceeded, `from` after `to` |
+| 400    | `urn:liarcas:problem:malformed-parameter` | non-numeric `page`/`size`, unparsable `from`/`to` |
+| 401    | (empty body)                              | missing or unknown API key |
+
+A tenant with no stored logs yet gets `200 OK` with an empty `content` array and `totalElements: 0`.
+
+### Tenant isolation
+
+A caller authenticated for `tenant-001` cannot retrieve `tenant-002`'s records, whatever filters it sends:
+
+1. The tenant comes only from the API key (`TenantPrincipal`). The endpoint never reads a
+   `tenantId` parameter, so `?tenantId=tenant-002` is ignored.
+2. The Elasticsearch index is derived from that tenant (`liarcas-logs-{tenantId}`), so the
+   search never touches another tenant's index.
+3. Every query also filters on the exact `tenantId` term. This covers tenant IDs that
+   sanitize to the same index name (for example `tenant-x` and `TENANT-X`).
+
+These rules are covered by `LogQueryControllerTest`, `LogQueryServiceTest`, and `LogQueryServiceIT`, and checked end to end by `runThis.ps1`.
 
 ## Log Event Shape
 
@@ -384,6 +416,19 @@ What this script does:
 - waits for the services to become reachable
 - posts a sample log through the ingestion API
 - verifies the log was stored in Elasticsearch
+- posts a log as a second tenant and checks, through `GET /logs`, that neither tenant can
+  see the other's logs (even with a spoofed `tenantId` parameter)
+- checks the query filters, pagination, `401` without a key, and `400` for an invalid level
+
+Compose sets up two development API keys for the ingestion and query services:
+
+| API key               | Tenant       |
+|-----------------------|--------------|
+| `local-dev-api-key`   | `tenant-001` |
+| `local-dev-api-key-2` | `tenant-002` |
+
+They are set with indexed variables (`LIARCAS_AUTH_CLIENTS_<n>_APIKEY`, `..._CLIENTID`,
+`..._TENANTID`), which replace the single default client from `application.yml`.
 
 ### Option 2: Start with Docker Compose directly
 
@@ -456,10 +501,17 @@ On Windows PowerShell:
 .\mvnw.cmd -B verify
 ```
 
-Current CI behavior:
+Integration tests (`*IT.java`) use Testcontainers and need a running Docker engine.
+The parent POM pins Testcontainers 1.21.4 because the version managed by Spring Boot
+3.4.1 cannot talk to Docker Engine 29+.
 
-- GitHub Actions runs the Maven wrapper
-- build includes unit tests and integration tests
+Current CI behavior (`.github/workflows/ci.yml`, on pull requests, pushes to `main`, and manual runs):
+
+- `./mvnw -B verify`: unit tests plus Testcontainers integration tests for all modules
+- `docker compose build`: builds the ingestion, processing, and root-cause images
+- `./runThis.ps1 -NoBuild`: end-to-end validation, including the tenant-scoped log query API
+- on failure: uploads test reports and Docker Compose logs as workflow artifacts
+- always tears the stack down; superseded runs for the same branch are cancelled
 
 ## Current Limitations
 

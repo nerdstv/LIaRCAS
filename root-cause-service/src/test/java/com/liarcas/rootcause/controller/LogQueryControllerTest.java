@@ -21,6 +21,7 @@ import org.springframework.test.web.servlet.MockMvc;
 import com.liarcas.rootcause.dto.LogEntryResponse;
 import com.liarcas.rootcause.dto.LogQueryFilter;
 import com.liarcas.rootcause.dto.PagedResponse;
+import com.liarcas.rootcause.exception.InvalidLogQueryException;
 import com.liarcas.rootcause.security.SecurityConfig;
 import com.liarcas.rootcause.service.LogQueryService;
 
@@ -116,7 +117,7 @@ class LogQueryControllerTest {
     @Test
     void shouldReturnBadRequestForInvalidQuery() throws Exception {
         when(logQueryService.queryLogs(eq("tenant-001"), any(LogQueryFilter.class), eq(0), eq(20)))
-                .thenThrow(new IllegalArgumentException("level must be one of [...]"));
+                .thenThrow(new InvalidLogQueryException("level must be one of [...]"));
 
         mockMvc.perform(get("/logs")
                         .header(API_KEY_HEADER, API_KEY)
